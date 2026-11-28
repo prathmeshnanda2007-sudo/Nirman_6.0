@@ -5,6 +5,7 @@ spatial compatibility validation, raster preprocessing, and terrain analysis.
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Query
 from fastapi.responses import JSONResponse
 import os
+import json
 import shutil
 import uuid
 from typing import Optional, Dict, Any, List
@@ -383,9 +384,10 @@ def plan_path_endpoint(
     start_r: int = Form(...),
     start_c: int = Form(...),
     goal_r: int = Form(...),
-    goal_c: int = Form(...)
+    goal_c: int = Form(...),
+    obstacles: Optional[str] = Form(None),
 ) -> Dict[str, Any]:
-    """Run A* path planner on traversability cost grid derived from DEM."""
+    """Run A* path planner on traversability cost grid derived from DEM, with optional dynamic obstacles."""
     ensure_dataset_registered(dem_id)
     if dem_id not in DATASET_REGISTRY:
         raise HTTPException(status_code=404, detail=f"DEM dataset '{dem_id}' not found.")
@@ -408,6 +410,24 @@ def plan_path_endpoint(
     H, W = costmap.shape
     scale_r = H / 512.0
     scale_c = W / 512.0
+
+    # Inject dynamic obstacles (in 512x512 coordinates) as lethal cells into the costmap
+    if obstacles:
+        try:
+            obs_list = json.loads(obstacles)
+            if isinstance(obs_list, list):
+                yy, xx = np.ogrid[:H, :W]
+                for obs in obs_list:
+                    obs_r = float(obs.get("r", 0)) * scale_r
+                    obs_c = float(obs.get("c", 0)) * scale_c
+                    obs_rad = max(2.0, float(obs.get("radius", 12)) * max(scale_r, scale_c))
+                    dist_sq = (yy - obs_r) ** 2 + (xx - obs_c) ** 2
+                    costmap[dist_sq <= obs_rad ** 2] = 1e6
+                    # Soft inflation ring around dynamic obstacle for safe clearance
+                    ring_mask = (dist_sq > obs_rad ** 2) & (dist_sq <= (obs_rad + 4.0) ** 2)
+                    costmap[ring_mask] = np.maximum(costmap[ring_mask], 25.0)
+        except Exception:
+            pass
 
     dem_start_r = int(np.clip(round(start_r * scale_r), 0, H - 1))
     dem_start_c = int(np.clip(round(start_c * scale_c), 0, W - 1))

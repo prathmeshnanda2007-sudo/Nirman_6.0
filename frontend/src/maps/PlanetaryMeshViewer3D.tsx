@@ -1,13 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Box, Layers, RotateCcw, Sliders, Maximize2, AlertCircle } from 'lucide-react';
+import { DynamicObstacle } from '../services/api';
 
 interface PlanetaryMeshViewer3DProps {
   heightmapUrl?: string;
   textureUrl?: string;
   pathCoords: [number, number][];
+  traversedPath?: [number, number][];
   startCoords?: [number, number];
   goalCoords?: [number, number];
+  roverPos?: [number, number];
+  roverHeading?: number;
+  roverSteerAngle?: number;
+  wheelSpin?: number;
+  simStatus?: 'idle' | 'running' | 'paused' | 'detecting' | 'replanning' | 'arrived';
+  obstacles?: DynamicObstacle[];
   elevationRange?: { min: number; max: number };
 }
 
@@ -15,8 +23,15 @@ export const PlanetaryMeshViewer3D: React.FC<PlanetaryMeshViewer3DProps> = ({
   heightmapUrl,
   textureUrl,
   pathCoords,
+  traversedPath = [],
   startCoords,
   goalCoords,
+  roverPos,
+  roverHeading = 0,
+  roverSteerAngle = 0,
+  wheelSpin = 0,
+  simStatus = 'idle',
+  obstacles = [],
   elevationRange,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -30,8 +45,16 @@ export const PlanetaryMeshViewer3D: React.FC<PlanetaryMeshViewer3DProps> = ({
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const meshRef = useRef<THREE.Mesh | null>(null);
   const pathLineRef = useRef<THREE.Line | null>(null);
+  const traversedLineRef = useRef<THREE.Line | null>(null);
   const startMarkerRef = useRef<THREE.Group | null>(null);
   const goalMarkerRef = useRef<THREE.Group | null>(null);
+  const roverGroupRef = useRef<THREE.Group | null>(null);
+  const roverConeRef = useRef<THREE.Mesh | null>(null);
+  const roverRadarRingRef = useRef<THREE.Mesh | null>(null);
+  const roverMastRef = useRef<THREE.Group | null>(null);
+  const wheelMeshesRef = useRef<THREE.Group[]>([]);
+  const frontWheelPivotsRef = useRef<THREE.Group[]>([]);
+  const obstaclesGroupRef = useRef<THREE.Group | null>(null);
   const originalElevationsRef = useRef<Float32Array | null>(null);
 
   // Orbit control state
@@ -152,6 +175,14 @@ export const PlanetaryMeshViewer3D: React.FC<PlanetaryMeshViewer3DProps> = ({
       cameraRef.current = null;
       meshRef.current = null;
       pathLineRef.current = null;
+      traversedLineRef.current = null;
+      roverGroupRef.current = null;
+      roverConeRef.current = null;
+      roverRadarRingRef.current = null;
+      roverMastRef.current = null;
+      wheelMeshesRef.current = [];
+      frontWheelPivotsRef.current = [];
+      obstaclesGroupRef.current = null;
       originalElevationsRef.current = null;
     };
   }, []);
@@ -523,6 +554,305 @@ export const PlanetaryMeshViewer3D: React.FC<PlanetaryMeshViewer3DProps> = ({
       pathLineRef.current = line;
     }
   }, [pathCoords, exaggeration]);
+
+  // Render 3D Traversed Breadcrumb Trail
+  useEffect(() => {
+    if (!sceneRef.current) return;
+    const scene = sceneRef.current;
+
+    if (traversedLineRef.current) {
+      scene.remove(traversedLineRef.current);
+      traversedLineRef.current.geometry.dispose();
+      traversedLineRef.current = null;
+    }
+
+    if (traversedPath.length > 1 && originalElevationsRef.current) {
+      const points: THREE.Vector3[] = [];
+      const elevations = originalElevationsRef.current;
+      const segments = 127;
+
+      for (let i = 0; i < traversedPath.length; i++) {
+        const [r, c] = traversedPath[i];
+        const x3d = (c / 512.0) * 100 - 50;
+        const z3d = (r / 512.0) * 100 - 50;
+        const gridR = Math.min(segments, Math.floor((r / 512.0) * segments));
+        const gridC = Math.min(segments, Math.floor((c / 512.0) * segments));
+        const rawElev = elevations[gridR * (segments + 1) + gridC] || 0.0;
+        const y3d = rawElev * 12.0 * exaggeration + 1.05;
+        points.push(new THREE.Vector3(x3d, y3d, z3d));
+      }
+
+      const geom = new THREE.BufferGeometry().setFromPoints(points);
+      const mat = new THREE.LineBasicMaterial({ color: 0x38bdf8, linewidth: 3 });
+      const line = new THREE.Line(geom, mat);
+      scene.add(line);
+      traversedLineRef.current = line;
+    }
+  }, [traversedPath, exaggeration]);
+
+  // Render 3D Dynamic Obstacles (Boulders + Hazard Rings)
+  useEffect(() => {
+    if (!sceneRef.current) return;
+    const scene = sceneRef.current;
+    const elevations = originalElevationsRef.current;
+    const segments = 127;
+
+    if (obstaclesGroupRef.current) {
+      scene.remove(obstaclesGroupRef.current);
+      obstaclesGroupRef.current = null;
+    }
+
+    if (!obstacles || obstacles.length === 0) return;
+
+    const group = new THREE.Group();
+    for (const obs of obstacles) {
+      const x3d = (obs.c / 512.0) * 100 - 50;
+      const z3d = (obs.r / 512.0) * 100 - 50;
+      let y3d = 0.5;
+      if (elevations) {
+        const gridR = Math.min(segments, Math.floor((obs.r / 512.0) * segments));
+        const gridC = Math.min(segments, Math.floor((obs.c / 512.0) * segments));
+        const rawElev = elevations[gridR * (segments + 1) + gridC] || 0.0;
+        y3d = rawElev * 12.0 * exaggeration;
+      }
+
+      const rad3d = (obs.radius / 512.0) * 100;
+      const obsNode = new THREE.Group();
+      obsNode.position.set(x3d, y3d, z3d);
+
+      // Jagged Martian Boulder
+      const rockGeom = new THREE.DodecahedronGeometry(Math.max(1.4, rad3d * 0.65), 0);
+      const rockMat = new THREE.MeshStandardMaterial({
+        color: obs.detected ? 0xef4444 : 0x9a3412,
+        emissive: obs.detected ? 0x991b1b : 0x431407,
+        emissiveIntensity: obs.detected ? 0.8 : 0.25,
+        roughness: 0.9,
+      });
+      const rock = new THREE.Mesh(rockGeom, rockMat);
+      rock.position.y = Math.max(0.8, rad3d * 0.35);
+      rock.scale.set(1.1, 0.75, 1.0);
+      rock.castShadow = true;
+      obsNode.add(rock);
+
+      // Hazard Perimeter Ring
+      const ringGeom = new THREE.RingGeometry(Math.max(1.8, rad3d * 0.85), Math.max(2.2, rad3d * 1.05), 24);
+      ringGeom.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: obs.detected ? 0xef4444 : 0xf59e0b,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+      });
+      const ring = new THREE.Mesh(ringGeom, ringMat);
+      ring.position.y = 0.55;
+      obsNode.add(ring);
+
+      group.add(obsNode);
+    }
+
+    scene.add(group);
+    obstaclesGroupRef.current = group;
+  }, [obstacles, exaggeration, loadingTerrain]);
+
+  // Create & Animate Realistic 3D Mars Rover Model
+  useEffect(() => {
+    if (!sceneRef.current) return;
+    const scene = sceneRef.current;
+
+    if (!roverGroupRef.current) {
+      const rover = new THREE.Group();
+      rover.rotation.order = 'YXZ';
+
+      // Main Chassis (Gold/Titanium Mars Rover Body)
+      const bodyGeom = new THREE.BoxGeometry(2.8, 0.85, 1.85);
+      const bodyMat = new THREE.MeshStandardMaterial({
+        color: 0xe2e8f0,
+        metalness: 0.55,
+        roughness: 0.3,
+      });
+      const body = new THREE.Mesh(bodyGeom, bodyMat);
+      body.position.y = 0.95;
+      body.castShadow = true;
+      rover.add(body);
+
+      // Rear RTG / Solar Deck
+      const deckGeom = new THREE.BoxGeometry(1.1, 0.32, 1.45);
+      const deckMat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.4, roughness: 0.4 });
+      const deck = new THREE.Mesh(deckGeom, deckMat);
+      deck.position.set(-0.75, 1.5, 0);
+      rover.add(deck);
+
+      // Rocker-Bogie Suspension Struts (Left & Right)
+      const strutMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.6, roughness: 0.4 });
+      const sideBarGeom = new THREE.BoxGeometry(2.3, 0.12, 0.12);
+      for (const zSide of [-1.05, 1.05]) {
+        const bar = new THREE.Mesh(sideBarGeom, strutMat);
+        bar.position.set(0, 0.68, zSide);
+        rover.add(bar);
+      }
+
+      // Articulated Camera Mast & Stereo Head (Front +X)
+      const mastGroup = new THREE.Group();
+      mastGroup.position.set(0.9, 1.38, 0);
+      const mastGeom = new THREE.CylinderGeometry(0.1, 0.12, 1.05, 8);
+      const mastMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8 });
+      const mast = new THREE.Mesh(mastGeom, mastMat);
+      mast.position.y = 0.52;
+      mastGroup.add(mast);
+
+      const camGeom = new THREE.BoxGeometry(0.48, 0.36, 0.78);
+      const camMat = new THREE.MeshStandardMaterial({
+        color: 0x0284c7,
+        emissive: 0x38bdf8,
+        emissiveIntensity: 0.75,
+      });
+      const camHead = new THREE.Mesh(camGeom, camMat);
+      camHead.position.set(0.08, 1.1, 0);
+      mastGroup.add(camHead);
+      rover.add(mastGroup);
+      roverMastRef.current = mastGroup;
+
+      // Front Headlights
+      const lightGeom = new THREE.SphereGeometry(0.14, 8, 8);
+      const lightMat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc });
+      for (const lz of [-0.62, 0.62]) {
+        const hl = new THREE.Mesh(lightGeom, lightMat);
+        hl.position.set(1.42, 0.92, lz);
+        rover.add(hl);
+      }
+
+      // 6 Realistic Wheels with Metallic Hub Spokes (Front 2 are steerable)
+      const tireGeom = new THREE.CylinderGeometry(0.45, 0.45, 0.36, 14);
+      tireGeom.rotateX(Math.PI / 2);
+      const tireMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 });
+      const spokeGeom = new THREE.BoxGeometry(0.75, 0.1, 0.4);
+      const spokeMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.6 });
+
+      const wheelSpecs: { pos: [number, number, number]; isFront: boolean }[] = [
+        { pos: [-1.05, 0.45, -1.1], isFront: false },
+        { pos: [0.0, 0.45, -1.1], isFront: false },
+        { pos: [1.05, 0.45, -1.1], isFront: true },
+        { pos: [-1.05, 0.45, 1.1], isFront: false },
+        { pos: [0.0, 0.45, 1.1], isFront: false },
+        { pos: [1.05, 0.45, 1.1], isFront: true },
+      ];
+
+      wheelMeshesRef.current = [];
+      frontWheelPivotsRef.current = [];
+
+      for (const spec of wheelSpecs) {
+        const pivot = new THREE.Group();
+        pivot.position.set(spec.pos[0], spec.pos[1], spec.pos[2]);
+
+        const wheelSpinGroup = new THREE.Group();
+        const tire = new THREE.Mesh(tireGeom, tireMat);
+        const spoke = new THREE.Mesh(spokeGeom, spokeMat);
+        wheelSpinGroup.add(tire);
+        wheelSpinGroup.add(spoke);
+        pivot.add(wheelSpinGroup);
+
+        rover.add(pivot);
+        wheelMeshesRef.current.push(wheelSpinGroup);
+        if (spec.isFront) {
+          frontWheelPivotsRef.current.push(pivot);
+        }
+      }
+
+      // Forward LiDAR Sensor Cone on ground
+      const coneGeom = new THREE.CircleGeometry(7.0, 16, -Math.PI / 5, (2 * Math.PI) / 5);
+      coneGeom.rotateX(-Math.PI / 2);
+      const coneMat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.25,
+        side: THREE.DoubleSide,
+      });
+      const cone = new THREE.Mesh(coneGeom, coneMat);
+      cone.position.set(1.1, 0.35, 0);
+      rover.add(cone);
+      roverConeRef.current = cone;
+
+      // 360° Analysis Radar Ring (shown when paused & analysing)
+      const radarGeom = new THREE.RingGeometry(4.2, 4.8, 32);
+      radarGeom.rotateX(-Math.PI / 2);
+      const radarMat = new THREE.MeshBasicMaterial({
+        color: 0xef4444,
+        transparent: true,
+        opacity: 0.0,
+        side: THREE.DoubleSide,
+      });
+      const radar = new THREE.Mesh(radarGeom, radarMat);
+      radar.position.set(0, 0.4, 0);
+      rover.add(radar);
+      roverRadarRingRef.current = radar;
+
+      scene.add(rover);
+      roverGroupRef.current = rover;
+    }
+
+    const rover = roverGroupRef.current;
+    const pos = roverPos || startCoords;
+    const elevations = originalElevationsRef.current;
+    const segments = 127;
+
+    const sampleY = (rPx: number, cPx: number) => {
+      if (!elevations) return 0.5;
+      const cr = Math.max(0, Math.min(511, rPx));
+      const cc = Math.max(0, Math.min(511, cPx));
+      const gridR = Math.min(segments, Math.floor((cr / 512.0) * segments));
+      const gridC = Math.min(segments, Math.floor((cc / 512.0) * segments));
+      const rawElev = elevations[gridR * (segments + 1) + gridC] || 0.0;
+      return rawElev * 12.0 * exaggeration;
+    };
+
+    if (pos) {
+      const x3d = (pos[1] / 512.0) * 100 - 50;
+      const z3d = (pos[0] / 512.0) * 100 - 50;
+      const y3d = sampleY(pos[0], pos[1]);
+      rover.position.set(x3d, y3d + 0.35, z3d);
+
+      // Compute terrain-aligned pitch and roll from forward/back & left/right samples
+      const drFwd = Math.sin(roverHeading) * 6;
+      const dcFwd = Math.cos(roverHeading) * 6;
+      const yFwd = sampleY(pos[0] + drFwd, pos[1] + dcFwd);
+      const yBack = sampleY(pos[0] - drFwd, pos[1] - dcFwd);
+      const dist3d = (12 / 512.0) * 100;
+      const pitch = Math.atan2(yFwd - yBack, dist3d);
+
+      const drRight = Math.cos(roverHeading) * 5;
+      const dcRight = -Math.sin(roverHeading) * 5;
+      const yRight = sampleY(pos[0] + drRight, pos[1] + dcRight);
+      const yLeft = sampleY(pos[0] - drRight, pos[1] - dcRight);
+      const roll = Math.atan2(yLeft - yRight, (10 / 512.0) * 100);
+
+      rover.rotation.y = -roverHeading;
+      rover.rotation.z = Math.max(-0.45, Math.min(0.45, pitch));
+      rover.rotation.x = Math.max(-0.45, Math.min(0.45, roll));
+    }
+
+    // Spin all 6 wheels & steer front 2 wheels
+    for (const w of wheelMeshesRef.current) {
+      w.rotation.z = -wheelSpin;
+    }
+    for (const fp of frontWheelPivotsRef.current) {
+      fp.rotation.y = -roverSteerAngle;
+    }
+
+    const isAlert = simStatus === 'detecting' || simStatus === 'replanning';
+    if (roverConeRef.current) {
+      const mat = roverConeRef.current.material as THREE.MeshBasicMaterial;
+      mat.color.setHex(isAlert ? 0xef4444 : 0x38bdf8);
+      mat.opacity = isAlert ? 0.52 : simStatus === 'running' ? 0.28 : 0.12;
+    }
+    if (roverRadarRingRef.current) {
+      const rMat = roverRadarRingRef.current.material as THREE.MeshBasicMaterial;
+      rMat.opacity = isAlert ? 0.8 : 0.0;
+    }
+    if (roverMastRef.current) {
+      // Pan camera mast left/right while paused & analysing
+      roverMastRef.current.rotation.y = isAlert ? Math.sin(Date.now() * 0.008) * 0.65 : 0;
+    }
+  }, [roverPos, roverHeading, roverSteerAngle, wheelSpin, startCoords, simStatus, exaggeration, loadingTerrain]);
 
   return (
     <div className="flex flex-col h-full bg-mars-900 rounded-xl border border-mars-700/60 overflow-hidden relative">
