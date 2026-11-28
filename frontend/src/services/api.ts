@@ -123,6 +123,14 @@ export interface TerrainPreset {
   description: string;
 }
 
+export interface DynamicObstacle {
+  id: string;
+  r: number;
+  c: number;
+  radius: number;
+  detected?: boolean;
+}
+
 export interface PathPlanResponse {
   success: boolean;
   plan: {
@@ -236,14 +244,21 @@ export async function planPath(
   startR: number,
   startC: number,
   goalR: number,
-  goalC: number
+  goalC: number,
+  obstacles?: DynamicObstacle[]
 ): Promise<PathPlanResponse> {
   const formData = new FormData();
   formData.append('dem_id', demId);
-  formData.append('start_r', startR.toString());
-  formData.append('start_c', startC.toString());
-  formData.append('goal_r', goalR.toString());
-  formData.append('goal_c', goalC.toString());
+  formData.append('start_r', Math.round(startR).toString());
+  formData.append('start_c', Math.round(startC).toString());
+  formData.append('goal_r', Math.round(goalR).toString());
+  formData.append('goal_c', Math.round(goalC).toString());
+  if (obstacles && obstacles.length > 0) {
+    formData.append(
+      'obstacles',
+      JSON.stringify(obstacles.map((o) => ({ r: o.r, c: o.c, radius: o.radius })))
+    );
+  }
 
   const res = await fetch(`${API_BASE}/plan-path`, {
     method: 'POST',
