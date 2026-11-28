@@ -523,10 +523,14 @@ export const MissionDashboard: React.FC = () => {
       }
 
       // Smooth acceleration & cornering speed control
-      const idx = pathIndexRef.current;
+      const idx = Math.min(Math.max(0, pathIndexRef.current), path.length - 1);
       const lookaheadIdx = Math.min(path.length - 1, idx + 7);
       const lookPt = path[lookaheadIdx];
       const curPos = roverPosRef.current;
+      if (!lookPt || !curPos) {
+        animId = requestAnimationFrame(step);
+        return;
+      }
 
       const targetHeading =
         lookPt[0] !== curPos[0] || lookPt[1] !== curPos[1]
@@ -567,9 +571,16 @@ export const MissionDashboard: React.FC = () => {
         }
       }
 
+      if (pathIndexRef.current >= path.length) {
+        pathIndexRef.current = Math.max(0, path.length - 1);
+      }
       const curIdx = pathIndexRef.current;
       const p0 = path[curIdx];
       const p1 = path[Math.min(curIdx + 1, path.length - 1)];
+      if (!p0 || !p1) {
+        animId = requestAnimationFrame(step);
+        return;
+      }
       const t = curIdx >= path.length - 1 ? 0 : subProgressRef.current;
 
       const curR = p0[0] + (p1[0] - p0[0]) * t;

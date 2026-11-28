@@ -563,6 +563,7 @@ export const PlanetaryMeshViewer3D: React.FC<PlanetaryMeshViewer3DProps> = ({
     if (traversedLineRef.current) {
       scene.remove(traversedLineRef.current);
       traversedLineRef.current.geometry.dispose();
+      (traversedLineRef.current.material as THREE.Material)?.dispose();
       traversedLineRef.current = null;
     }
 
@@ -599,6 +600,17 @@ export const PlanetaryMeshViewer3D: React.FC<PlanetaryMeshViewer3DProps> = ({
 
     if (obstaclesGroupRef.current) {
       scene.remove(obstaclesGroupRef.current);
+      obstaclesGroupRef.current.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          const m = child as THREE.Mesh;
+          m.geometry?.dispose();
+          if (Array.isArray(m.material)) {
+            m.material.forEach((mat) => mat.dispose());
+          } else {
+            m.material?.dispose();
+          }
+        }
+      });
       obstaclesGroupRef.current = null;
     }
 

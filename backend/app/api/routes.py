@@ -262,7 +262,8 @@ async def upload_raster(
     upload_dir = os.path.abspath("datasets/raw")
     os.makedirs(upload_dir, exist_ok=True)
 
-    dest_filename = f"{uuid.uuid4().hex[:6]}_{file.filename}"
+    safe_name = os.path.basename(file.filename or "upload.tif")
+    dest_filename = f"{uuid.uuid4().hex[:6]}_{safe_name}"
     dest_path = os.path.join(upload_dir, dest_filename)
 
     with open(dest_path, "wb") as buffer:
@@ -412,20 +413,44 @@ def plan_path_endpoint(
     scale_c = W / 512.0
 
     # Inject dynamic obstacles (in 512x512 coordinates) as lethal cells into the costmap
-    if obstacles:
+    if isinstance(obstacles, str) and obstacles.strip():
+        if len(obstacles) > 16384:
+            raise HTTPException(status_code=400, detail="Obstacles payload exceeds maximum permitted size.")
         try:
             obs_list = json.loads(obstacles)
             if isinstance(obs_list, list):
-                yy, xx = np.ogrid[:H, :W]
-                for obs in obs_list:
-                    obs_r = float(obs.get("r", 0)) * scale_r
-                    obs_c = float(obs.get("c", 0)) * scale_c
-                    obs_rad = max(2.0, float(obs.get("radius", 12)) * max(scale_r, scale_c))
-                    dist_sq = (yy - obs_r) ** 2 + (xx - obs_c) ** 2
-                    costmap[dist_sq <= obs_rad ** 2] = 1e6
+                # Cap maximum dynamic obstacles to prevent algorithmic DoS
+                for obs in obs_list[:40]:
+                    if not isinstance(obs, dict):
+                        continue
+                    try:
+                        raw_r = float(obs.get("r", 0))
+                        raw_c = float(obs.get("c", 0))
+                        raw_rad = float(obs.get("radius", 12))
+                    except (ValueError, TypeError):
+                        continue
+                    if not (np.isfinite(raw_r) and np.isfinite(raw_c) and np.isfinite(raw_rad)):
+                        continue
+                    obs_r = raw_r * scale_r
+                    obs_c = raw_c * scale_c
+                    obs_rad = float(np.clip(raw_rad * max(scale_r, scale_c), 2.0, min(H, W) / 2.0))
+
+                    # Localized subgrid evaluation (avoids full HxW allocation per obstacle)
+                    r_min = max(0, int(obs_r - obs_rad - 6))
+                    r_max = min(H, int(obs_r + obs_rad + 6))
+                    c_min = max(0, int(obs_c - obs_rad - 6))
+                    c_max = min(W, int(obs_c + obs_rad + 6))
+                    if r_max <= r_min or c_max <= c_min:
+                        continue
+
+                    sub_y, sub_x = np.ogrid[r_min:r_max, c_min:c_max]
+                    dist_sq = (sub_y - obs_r) ** 2 + (sub_x - obs_c) ** 2
+                    sub_cost = costmap[r_min:r_max, c_min:c_max]
+                    sub_cost[dist_sq <= obs_rad ** 2] = 1e6
                     # Soft inflation ring around dynamic obstacle for safe clearance
                     ring_mask = (dist_sq > obs_rad ** 2) & (dist_sq <= (obs_rad + 4.0) ** 2)
-                    costmap[ring_mask] = np.maximum(costmap[ring_mask], 25.0)
+                    sub_cost[ring_mask] = np.maximum(sub_cost[ring_mask], 25.0)
+                    costmap[r_min:r_max, c_min:c_max] = sub_cost
         except Exception:
             pass
 
